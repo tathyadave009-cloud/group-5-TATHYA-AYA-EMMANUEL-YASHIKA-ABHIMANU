@@ -3,6 +3,9 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Finance.Api.Services;
 
+/// <summary>
+/// Represents an approved department expense returned by the API.
+/// </summary>
 public record Expense(
     Guid Id,
     string DepartmentCode,
@@ -10,55 +13,95 @@ public record Expense(
     string Description,
     DateTime CreatedAtUtc);
 
+/// <summary>
+/// Result of attempting to record a department expense.
+/// </summary>
 public record ExpenseResult(
     bool Approved,
     string Message,
     decimal? RemainingBudget,
     Expense? Expense);
 
-// BF-06: the answer when Finance tries to change a department's budget.
+/// <summary>
+/// BF-06: Result returned when Finance updates a department's yearly budget.
+/// </summary>
 public record BudgetChangeResult(
     bool Success,
     string Message);
 
+/// <summary>
+/// BF-14: Paginated list of department expenses.
+/// </summary>
 public record ExpensePage(
     Expense[] Items,
     int Page,
     int PageSize,
     int TotalCount);
 
+/// <summary>
+/// Manages department budgets and expenses in <see cref="AppDbContext"/>, including database migration and seeding on startup.
+/// </summary>
 public class ExpenseService : IBudgetFundingService
 {
     private readonly IDbContextFactory<AppDbContext> _dbFactory;
+    private readonly Dictionary<string, decimal> _startingBudgets;
     private readonly object _lock = new();
+    private bool _initialized;
 
+    /// <summary>
+    /// Initializes a new instance of <see cref="ExpenseService"/>, applying migrations (on SQL Server) or creating the schema (on in-memory databases) and seeding initial department budgets.
+    /// </summary>
+    /// <param name="dbFactory">Factory for creating <see cref="AppDbContext"/> instances.</param>
+    /// <param name="budgets">Initial department codes and allocated amounts to seed if not present.</param>
     public ExpenseService(
         IDbContextFactory<AppDbContext> dbFactory,
         Dictionary<string, decimal> budgets)
     {
         _dbFactory = dbFactory;
+        _startingBudgets = budgets;
+        InitializeDatabase();
+    }
 
-        using var db = _dbFactory.CreateDbContext();
-        db.Database.EnsureCreated();
-
-        // Seed only departments that are not in the database yet,
-        // so budget changes survive a restart.
-        foreach (var (code, amount) in budgets)
+    /// <summary>
+    /// BF-09: Applies EF Core migrations when SQL Server is used (or <c>EnsureCreated</c> for in-memory tests) and seeds the 7 department budgets.
+    /// </summary>
+    public void InitializeDatabase()
+    {
+        lock (_lock)
         {
-            string key = code.Trim().ToUpperInvariant();
-            if (!db.Budgets.Any(b => b.DepartmentCode == key))
-            {
-                db.Budgets.Add(new BudgetEntity
-                {
-                    DepartmentCode = key,
-                    Allocated = amount,
-                    CreatedAtUtc = DateTime.UtcNow,
-                    UpdatedAtUtc = DateTime.UtcNow
-                });
-            }
-        }
+            if (_initialized)
+                return;
 
-        db.SaveChanges();
+            using var db = _dbFactory.CreateDbContext();
+            if (db.Database.IsSqlServer())
+            {
+                db.Database.Migrate();
+            }
+            else
+            {
+                db.Database.EnsureCreated();
+            }
+
+            // Seed only departments that are not in the database yet,
+            // so budget changes survive a restart.
+            foreach (var (code, amount) in _startingBudgets)
+            {
+                string key = code.Trim().ToUpperInvariant();
+                if (!db.Budgets.Any(b => b.DepartmentCode == key))
+                {
+                    db.Budgets.Add(new BudgetEntity
+                    {
+                        DepartmentCode = key,
+                        Allocated = amount,
+                        CreatedAtUtc = DateTime.UtcNow,
+                        UpdatedAtUtc = DateTime.UtcNow
+                    });
+                }
+            }
+
+            db.SaveChanges();
+            _initialized = true;
+        }
     }
 
     private static decimal SpentFor(AppDbContext db, string code) =>
@@ -67,8 +110,16 @@ public class ExpenseService : IBudgetFundingService
             .Sum(e => (decimal?)e.Amount) ?? 0m;
 
     private static Expense ToExpense(ExpenseEntity e) =>
-        new(e.Id, e.DepartmentCode, e.Amount, e.Description, e.CreatedAtUtc);
+        new(
+            e.Id,
+            e.DepartmentCode,
+            e.Amount,
+            e.Description,
+            DateTime.SpecifyKind(e.CreatedAtUtc, DateTimeKind.Utc));
 
+    /// <summary>
+    /// Validates and records a department expense if sufficient budget remains.
+    /// </summary>
     public ExpenseResult RecordExpense(
         string? departmentCode,
         decimal amount,
@@ -123,6 +174,9 @@ public class ExpenseService : IBudgetFundingService
         }
     }
 
+    /// <summary>
+    /// Returns the remaining budget for a department, or <c>null</c> if the department is unknown.
+    /// </summary>
     public decimal? GetRemainingBudget(string departmentCode)
     {
         string code = departmentCode.Trim().ToUpperInvariant();
@@ -139,7 +193,9 @@ public class ExpenseService : IBudgetFundingService
         }
     }
 
-    // BF-06: the department's current yearly budget, or null if unknown.
+    /// <summary>
+    /// BF-06: Returns the department's current yearly allocated budget, or <c>null</c> if unknown.
+    /// </summary>
     public decimal? GetAllocated(string departmentCode)
     {
         string code = departmentCode.Trim().ToUpperInvariant();
@@ -153,8 +209,9 @@ public class ExpenseService : IBudgetFundingService
         }
     }
 
-    // BF-06: Finance changes a department's yearly budget.
-    // Refused if the new budget is lower than what is already spent.
+    /// <summary>
+    /// BF-06: Updates a department's yearly budget allocation, refusing amounts below what is already spent.
+    /// </summary>
     public BudgetChangeResult SetAllocation(
         string? departmentCode,
         decimal newAllocated)
@@ -195,8 +252,9 @@ public class ExpenseService : IBudgetFundingService
         }
     }
 
-    // Used by BF-07 when a funding request is approved.
-    // Adds the money to the yearly budget, so what is left goes up too.
+    /// <summary>
+    /// BF-07: Adds approved funding request funds to a department's yearly budget.
+    /// </summary>
     public void AddFunds(string departmentCode, decimal amount)
     {
         if (string.IsNullOrWhiteSpace(departmentCode))
@@ -224,7 +282,9 @@ public class ExpenseService : IBudgetFundingService
         }
     }
 
-    // Retained for compatibility with the existing Sprint 1 tests.
+    /// <summary>
+    /// Returns all recorded expenses ordered by insertion sequence.
+    /// </summary>
     public Expense[] GetExpenses()
     {
         lock (_lock)
@@ -240,6 +300,9 @@ public class ExpenseService : IBudgetFundingService
         }
     }
 
+    /// <summary>
+    /// BF-14: Returns a paginated list of expenses, optionally filtered by department, newest first.
+    /// </summary>
     public ExpensePage GetExpenses(
         string? departmentCode,
         int page,
