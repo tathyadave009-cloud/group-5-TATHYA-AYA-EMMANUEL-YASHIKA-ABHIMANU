@@ -6,15 +6,36 @@ using System.Threading.Tasks;
 
 namespace Finance.Api.Services;
 
+/// <summary>
+/// Typed HTTP client for the Staff/HR service (group 6).
+/// The base address comes from the <c>Hr:BaseUrl</c> setting and must be the root of HR's API
+/// (e.g. https://cmes-staffhr-api-gtofz7g3n2z56.azurewebsites.net/), because HR's routes
+/// (/requisitions, /headcounts/payroll) are not under /api/hr/v1. Contract source: HR's OpenAPI
+/// document at {Hr:BaseUrl}/openapi/v1.json.
+/// </summary>
 public sealed class HrClient
 {
     private readonly HttpClient _httpClient;
 
+    /// <summary>Creates the client around the HttpClient configured in Program.cs.</summary>
+    /// <param name="httpClient">HttpClient whose BaseAddress is HR's API root, or null when HR is not configured.</param>
     public HrClient(HttpClient httpClient)
     {
         _httpClient = httpClient;
     }
 
+    /// <summary>
+    /// BF-29 (HR-C17): tells HR the budget decision for a hire requisition with
+    /// PATCH {Hr:BaseUrl}/requisitions/{number} and body { "budgetDecision": "Approved" | "Rejected" }.
+    /// </summary>
+    /// <param name="requisitionNumber">HR's requisition number, e.g. REQ-0000001 (sent by HR as its own field).</param>
+    /// <param name="approved">True for Approved, false for Rejected.</param>
+    /// <param name="cancellationToken">Cancels the call; a 5 second timeout also applies.</param>
+    /// <returns>
+    /// True only when HR answers 2xx with its requisition (JSON) showing the same budgetDecision.
+    /// False when HR is not configured, down, slow, refuses the change, or answers with something
+    /// that is not the requisition (for example a web page), so the page shows "Failed" instead of a false "Yes".
+    /// </returns>
     public async Task<bool> TryNotifyDecisionAsync(
         string requisitionNumber,
         bool approved,
@@ -47,9 +68,24 @@ public sealed class HrClient
                 HttpCompletionOption.ResponseHeadersRead,
                 timeout.Token);
 
-            return response.IsSuccessStatusCode;
+            if (!response.IsSuccessStatusCode)
+                return false;
+
+            // HR answers 200 with the updated RequisitionDto. Check it really is HR's
+            // requisition and that it now carries our decision.
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                   document.RootElement.TryGetProperty("budgetDecision", out var recorded) &&
+                   recorded.ValueKind == JsonValueKind.String &&
+                   string.Equals(recorded.GetString(), decision, StringComparison.OrdinalIgnoreCase);
         }
         catch (HttpRequestException)
+        {
+            return false;
+        }
+        catch (JsonException)
         {
             return false;
         }

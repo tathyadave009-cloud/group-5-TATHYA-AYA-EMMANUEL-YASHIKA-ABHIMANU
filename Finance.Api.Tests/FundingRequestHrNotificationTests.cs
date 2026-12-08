@@ -2,6 +2,7 @@
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,11 +11,25 @@ using Finance.Api.Services;
 using Microsoft.AspNetCore.Mvc;
 using Xunit;
 
+// BF-29: the funding decision goes back to HR with PATCH {Hr:BaseUrl}/requisitions/{number}
+// and { "budgetDecision": "Approved" | "Rejected" } (HR's OpenAPI, UpdateRequisitionRequest).
+// HR answers 200 with the updated RequisitionDto.
 public class FundingRequestHrNotificationTests
 {
+    private const string HrRoot = "https://hr.example.test/";
+
+    /// <summary>A trimmed RequisitionDto as HR's PATCH returns it.</summary>
+    internal static string RequisitionJson(string number, string budgetDecision) =>
+        "{\"requisitionNumber\":\"" + number + "\",\"type\":\"Hire\"," +
+        "\"department\":{\"code\":\"EMS\",\"name\":\"Emergency Services\"}," +
+        "\"roleTitle\":\"Paramedic\",\"positions\":1,\"positionsFilled\":0," +
+        "\"status\":\"AwaitingBudget\",\"reasonCode\":\"VACANCY\"," +
+        "\"budgetDecision\":\"" + budgetDecision + "\",\"staffNumber\":null," +
+        "\"createdAtUtc\":\"2026-12-01T10:00:00Z\",\"funding\":null}";
+
     [Theory]
-    [InlineData(true, 204, "Approved", true)]
-    [InlineData(false, 204, "Rejected", true)]
+    [InlineData(true, 200, "Approved", true)]
+    [InlineData(false, 200, "Rejected", true)]
     [InlineData(true, 503, "Approved", false)]
     [InlineData(false, 503, "Rejected", false)]
     public async Task DecisionIsKeptWhetherHrNotificationSucceedsOrFails(
@@ -23,11 +38,12 @@ public class FundingRequestHrNotificationTests
         string expectedDecision,
         bool expectedNotified)
     {
-        using var handler = new FakeHrHandler((HttpStatusCode)hrStatusCode);
-        using var httpClient = new HttpClient(handler)
-        {
-            BaseAddress = new Uri("https://hr.example.test/")
-        };
+        string body = hrStatusCode == 200
+            ? RequisitionJson("REQ-0000001", expectedDecision)
+            : "{\"title\":\"Service Unavailable\",\"status\":503}";
+
+        using var handler = new FakeHrHandler((HttpStatusCode)hrStatusCode, body, "application/json");
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(HrRoot) };
 
         var service = new FundingRequestService(new FakeBudgetFundingService());
         var controller = new FundingRequestsController(service);
@@ -64,6 +80,61 @@ public class FundingRequestHrNotificationTests
         Assert.Equal(
             expectedDecision,
             payload.RootElement.GetProperty("budgetDecision").GetString());
+        Assert.Single(payload.RootElement.EnumerateObject());
+    }
+
+    [Fact]
+    public async Task TryNotifyDecision_HrSendsWebPageWith200_ReturnsFalse()
+    {
+        // HR's host answers unknown paths (such as /api/hr/v1/...) with its website and 200.
+        using var handler = new FakeHrHandler(
+            HttpStatusCode.OK, "<!doctype html><html><body>CMES</body></html>", "text/html");
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(HrRoot) };
+
+        bool notified = await new HrClient(httpClient)
+            .TryNotifyDecisionAsync("REQ-0000001", approved: true);
+
+        Assert.False(notified);
+    }
+
+    [Fact]
+    public async Task TryNotifyDecision_HrRecordsDifferentDecision_ReturnsFalse()
+    {
+        using var handler = new FakeHrHandler(
+            HttpStatusCode.OK, RequisitionJson("REQ-0000001", "Pending"), "application/json");
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(HrRoot) };
+
+        bool notified = await new HrClient(httpClient)
+            .TryNotifyDecisionAsync("REQ-0000001", approved: true);
+
+        Assert.False(notified);
+    }
+
+    [Fact]
+    public async Task TryNotifyDecision_HrNotConfigured_DoesNotCall()
+    {
+        using var handler = new FakeHrHandler(HttpStatusCode.OK, "{}", "application/json");
+        using var httpClient = new HttpClient(handler); // no BaseAddress
+
+        bool notified = await new HrClient(httpClient)
+            .TryNotifyDecisionAsync("REQ-0000001", approved: true);
+
+        Assert.False(notified);
+        Assert.Equal(0, handler.CallCount);
+    }
+
+    [Fact]
+    public async Task TryNotifyDecision_RequisitionNumberIsEscapedInPath()
+    {
+        using var handler = new FakeHrHandler(
+            HttpStatusCode.OK, RequisitionJson("REQ 1/2", "Rejected"), "application/json");
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(HrRoot) };
+
+        bool notified = await new HrClient(httpClient)
+            .TryNotifyDecisionAsync(" REQ 1/2 ", approved: false);
+
+        Assert.True(notified);
+        Assert.Equal("/requisitions/REQ%201%2F2", handler.RawPath);
     }
 
     private sealed class FakeBudgetFundingService : IBudgetFundingService
@@ -71,18 +142,24 @@ public class FundingRequestHrNotificationTests
         public void AddFunds(string departmentCode, decimal amount) { }
     }
 
-    private sealed class FakeHrHandler : HttpMessageHandler
+    /// <summary>Fake HR service that records the outbound request.</summary>
+    internal sealed class FakeHrHandler : HttpMessageHandler
     {
         private readonly HttpStatusCode _statusCode;
+        private readonly string _responseBody;
+        private readonly string _mediaType;
 
-        public FakeHrHandler(HttpStatusCode statusCode)
+        public FakeHrHandler(HttpStatusCode statusCode, string responseBody, string mediaType)
         {
             _statusCode = statusCode;
+            _responseBody = responseBody;
+            _mediaType = mediaType;
         }
 
         public int CallCount { get; private set; }
         public HttpMethod? Method { get; private set; }
         public string? Path { get; private set; }
+        public string? RawPath { get; private set; }
         public string Body { get; private set; } = "";
 
         protected override async Task<HttpResponseMessage> SendAsync(
@@ -92,11 +169,17 @@ public class FundingRequestHrNotificationTests
             CallCount++;
             Method = request.Method;
             Path = request.RequestUri?.AbsolutePath;
+            RawPath = request.RequestUri?.GetComponents(UriComponents.Path, UriFormat.UriEscaped) is { } p
+                ? "/" + p
+                : null;
             Body = request.Content is null
                 ? ""
                 : await request.Content.ReadAsStringAsync(cancellationToken);
 
-            return new HttpResponseMessage(_statusCode);
+            return new HttpResponseMessage(_statusCode)
+            {
+                Content = new StringContent(_responseBody, Encoding.UTF8, _mediaType)
+            };
         }
     }
 }

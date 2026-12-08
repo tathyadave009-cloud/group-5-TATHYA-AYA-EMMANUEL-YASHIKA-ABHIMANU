@@ -173,7 +173,7 @@ export default function FundingRequests() {
                       ? '—'
                       : r.hrNotified
                         ? 'Yes'
-                        : 'No'}
+                        : 'Failed'}
                   </td>
                   <td>
                     {status === 'Pending' && canApprove && (
