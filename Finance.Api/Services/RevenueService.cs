@@ -1,7 +1,11 @@
-﻿
+﻿using Finance.Api.Data;
+using Microsoft.EntityFrameworkCore;
+
 namespace Finance.Api.Services;
 
-// Represents a recorded city revenue transaction.
+/// <summary>
+/// Represents a recorded city revenue transaction returned by the API.
+/// </summary>
 public record Revenue(
     Guid Id,
     string Source,
@@ -13,18 +17,22 @@ public record Revenue(
     DateOnly? DueDate = null,
     string? OverdueNoticeStatus = null);
 
-// Represents the result of recording revenue.
+/// <summary>
+/// Represents the result of recording a city revenue transaction.
+/// </summary>
 public record RevenueResult(
     bool Approved,
     string Message,
     Revenue? Revenue);
 
+/// <summary>
+/// BF-08 / BF-09: Validates and persists city revenue transactions in <see cref="AppDbContext"/>.
+/// </summary>
 public class RevenueService
 {
-    private readonly List<Revenue> _revenues = new();
+    private readonly IDbContextFactory<AppDbContext> _dbFactory;
     private readonly object _lock = new();
 
-    // Allowed revenue sources.
     private static readonly HashSet<string> ValidSources =
         new(StringComparer.OrdinalIgnoreCase)
         {
@@ -34,8 +42,26 @@ public class RevenueService
             "FEES"
         };
 
-    // Validates and records a revenue transaction.
+    /// <summary>
+    /// Initializes a new database-backed <see cref="RevenueService"/>.
+    /// </summary>
+    /// <param name="dbFactory">Factory for creating <see cref="AppDbContext"/> instances.</param>
+    public RevenueService(IDbContextFactory<AppDbContext> dbFactory)
+    {
+        _dbFactory = dbFactory;
+    }
 
+    /// <summary>
+    /// Initializes a new <see cref="RevenueService"/> backed by an isolated in-memory <see cref="AppDbContext"/> for standalone unit tests.
+    /// </summary>
+    public RevenueService()
+        : this(CreateDefaultInMemoryFactory())
+    {
+    }
+
+    /// <summary>
+    /// Validates and records a city revenue transaction in the database.
+    /// </summary>
     public RevenueResult RecordRevenue(
         string? source,
         string? departmentCode,
@@ -43,22 +69,18 @@ public class RevenueService
         string? description,
         string? residentId = null,
         DateOnly? dueDate = null)
-
     {
-        // Validate revenue source.
         if (string.IsNullOrWhiteSpace(source) ||
             !ValidSources.Contains(source.Trim()))
         {
             return new(false, "Invalid revenue source.", null);
         }
 
-        // Validate department code.
         if (string.IsNullOrWhiteSpace(departmentCode))
         {
             return new(false, "Department code is required.", null);
         }
 
-        // Validate amount.
         if (amount <= 0)
         {
             return new(false, "Amount must be greater than zero.", null);
@@ -72,107 +94,147 @@ public class RevenueService
                 null);
         }
 
-        // Validate description.
         if (string.IsNullOrWhiteSpace(description))
         {
             return new(false, "Description is required.", null);
         }
 
-        // Verify that the department exists.
-        var department = Finance.Api.Data.DepartmentBudgets.Find(
-            departmentCode);
-
+        var department = DepartmentBudgets.Find(departmentCode);
         if (department is null)
         {
             return new(false, "Unknown department code.", null);
         }
 
-        // Safely create and store the revenue transaction.
+        bool isFine = source.Trim().Equals("FINES", StringComparison.OrdinalIgnoreCase);
+
+        var entity = new RevenueEntity
+        {
+            Id = Guid.NewGuid(),
+            Source = source.Trim().ToUpperInvariant(),
+            DepartmentCode = department.Code,
+            Amount = amount,
+            Description = description.Trim(),
+            CreatedAtUtc = DateTime.UtcNow,
+            ResidentId = isFine ? residentId?.Trim() : null,
+            DueDate = isFine ? dueDate : null,
+            OverdueNoticeStatus = null
+        };
+
         lock (_lock)
         {
-
-           var revenue = new Revenue(
-    Guid.NewGuid(),
-    source.Trim().ToUpperInvariant(),
-    department.Code,
-    amount,
-    description.Trim(),
-    DateTime.UtcNow,
-    source.Trim().Equals("FINES", StringComparison.OrdinalIgnoreCase)
-        ? residentId?.Trim()
-        : null,
-    source.Trim().Equals("FINES", StringComparison.OrdinalIgnoreCase)
-        ? dueDate
-        : null);
-
-
-
-            _revenues.Add(revenue);
+            using var db = _dbFactory.CreateDbContext();
+            db.Revenues.Add(entity);
+            db.SaveChanges();
 
             return new(
                 true,
                 "Revenue recorded successfully.",
-                revenue);
+                ToModel(entity));
         }
     }
 
-
-    // Finds a revenue transaction using its ID.
+    /// <summary>
+    /// Finds a recorded revenue transaction by its public identifier.
+    /// </summary>
     public Revenue? GetRevenueById(Guid id)
     {
         lock (_lock)
         {
-            return _revenues.Find(revenue => revenue.Id == id);
+            using var db = _dbFactory.CreateDbContext();
+            var entity = db.Revenues
+                .AsNoTracking()
+                .FirstOrDefault(revenue => revenue.Id == id);
+
+            return entity is null ? null : ToModel(entity);
         }
     }
 
-    // Updates the result of an overdue fine notification.
+    /// <summary>
+    /// BF-20: Updates the delivery status of an overdue fine notice in the database.
+    /// </summary>
     public bool UpdateOverdueNoticeStatus(Guid id, string status)
     {
         lock (_lock)
         {
-            int index = _revenues.FindIndex(
-                revenue => revenue.Id == id);
-
-            if (index < 0)
+            using var db = _dbFactory.CreateDbContext();
+            var entity = db.Revenues.FirstOrDefault(revenue => revenue.Id == id);
+            if (entity is null)
             {
                 return false;
             }
 
-            _revenues[index] = _revenues[index] with
-            {
-                OverdueNoticeStatus = status
-            };
+            entity.OverdueNoticeStatus = status;
+            db.SaveChanges();
 
             return true;
         }
     }
 
-    // Returns all recorded revenue transactions.
+    /// <summary>
+    /// Returns all recorded revenue transactions in insertion order.
+    /// </summary>
     public Revenue[] GetRevenues()
     {
         lock (_lock)
         {
-            return _revenues.ToArray();
+            using var db = _dbFactory.CreateDbContext();
+            return db.Revenues
+                .AsNoTracking()
+                .OrderBy(revenue => revenue.Seq)
+                .AsEnumerable()
+                .Select(ToModel)
+                .ToArray();
         }
     }
 
-    // Returns total revenue grouped by source.
+    /// <summary>
+    /// Returns total revenue grouped by source (FINES, FARES, BILLS, FEES).
+    /// </summary>
     public Dictionary<string, decimal> GetRevenueSummary()
     {
         lock (_lock)
         {
+            using var db = _dbFactory.CreateDbContext();
             var summary = ValidSources.ToDictionary(
                 source => source,
-                source => 0m,
+                _ => 0m,
                 StringComparer.OrdinalIgnoreCase);
 
-            foreach (var revenue in _revenues)
+            foreach (var entity in db.Revenues.AsNoTracking())
             {
-                summary[revenue.Source] += revenue.Amount;
+                summary[entity.Source] += entity.Amount;
             }
 
             return summary;
         }
+    }
+
+    private static Revenue ToModel(RevenueEntity entity) =>
+        new(
+            entity.Id,
+            entity.Source,
+            entity.DepartmentCode,
+            entity.Amount,
+            entity.Description,
+            DateTime.SpecifyKind(entity.CreatedAtUtc, DateTimeKind.Utc),
+            entity.ResidentId,
+            entity.DueDate,
+            entity.OverdueNoticeStatus);
+
+    private static IDbContextFactory<AppDbContext> CreateDefaultInMemoryFactory() =>
+        new InMemoryDbContextFactory($"revenues-{Guid.NewGuid()}");
+
+    private sealed class InMemoryDbContextFactory : IDbContextFactory<AppDbContext>
+    {
+        private readonly DbContextOptions<AppDbContext> _options;
+
+        public InMemoryDbContextFactory(string databaseName)
+        {
+            _options = new DbContextOptionsBuilder<AppDbContext>()
+                .UseInMemoryDatabase(databaseName)
+                .Options;
+        }
+
+        public AppDbContext CreateDbContext() => new(_options);
     }
 }

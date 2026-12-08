@@ -90,10 +90,15 @@ builder.Services.AddSingleton<IBudgetFundingService>(
     provider =>
         provider.GetRequiredService<ExpenseService>());
 
-builder.Services.AddSingleton<FundingRequestService>();
+builder.Services.AddSingleton<FundingRequestService>(sp =>
+    new FundingRequestService(
+        sp.GetRequiredService<IDbContextFactory<AppDbContext>>(),
+        sp.GetRequiredService<IBudgetFundingService>()));
 
-// Register the revenue service for Sprint 2 BF-08.
-builder.Services.AddSingleton<RevenueService>();
+// Register the database-backed revenue service (BF-08 / BF-09).
+builder.Services.AddSingleton<RevenueService>(sp =>
+    new RevenueService(
+        sp.GetRequiredService<IDbContextFactory<AppDbContext>>()));
 
 // BF-20: Security notification client.
 builder.Services.AddHttpClient<SecurityNotificationService>(client =>
@@ -117,8 +122,16 @@ builder.Services.AddHttpClient<HrClient>(client =>
 
 var app = builder.Build();
 
-// Create the ExpenseService now so the database is checked at startup.
-app.Services.GetRequiredService<ExpenseService>();
+// Migrate/initialize the database and seed budgets at startup (BF-09).
+// Log startup database errors instead of crashing the host so /health and API error handlers stay reachable (#52).
+try
+{
+    app.Services.GetRequiredService<ExpenseService>();
+}
+catch (Exception ex)
+{
+    app.Logger.LogError(ex, "Database initialization failed during startup.");
+}
 
 app.UseExceptionHandler(exceptionHandlerApp =>
 {
