@@ -59,6 +59,7 @@ builder.Services.AddSwaggerGen(options =>
 
 // BF-10: JWT login and roles from Registration (on when Jwt:Key is set).
 builder.Services.AddFinanceAuth(builder.Configuration);
+builder.Services.AddHttpContextAccessor();
 
 builder.Services.AddCors(options =>
     options.AddDefaultPolicy(policy =>
@@ -84,7 +85,8 @@ builder.Services.AddDbContextFactory<AppDbContext>(options =>
 builder.Services.AddSingleton<ExpenseService>(sp =>
     new ExpenseService(
         sp.GetRequiredService<IDbContextFactory<AppDbContext>>(),
-        DepartmentBudgets.StartingBudgets()));
+        DepartmentBudgets.StartingBudgets(),
+        sp.GetService<IHttpContextAccessor>()));
 
 builder.Services.AddSingleton<IBudgetFundingService>(
     provider =>
@@ -93,12 +95,14 @@ builder.Services.AddSingleton<IBudgetFundingService>(
 builder.Services.AddSingleton<FundingRequestService>(sp =>
     new FundingRequestService(
         sp.GetRequiredService<IDbContextFactory<AppDbContext>>(),
-        sp.GetRequiredService<IBudgetFundingService>()));
+        sp.GetRequiredService<IBudgetFundingService>(),
+        httpContextAccessor: sp.GetService<IHttpContextAccessor>()));
 
-// Register the database-backed revenue service (BF-08 / BF-09).
+// Register the database-backed revenue service (BF-08 / BF-09 / BF-22).
 builder.Services.AddSingleton<RevenueService>(sp =>
     new RevenueService(
-        sp.GetRequiredService<IDbContextFactory<AppDbContext>>()));
+        sp.GetRequiredService<IDbContextFactory<AppDbContext>>(),
+        sp.GetService<IHttpContextAccessor>()));
 
 // BF-20: Security notification client.
 builder.Services.AddHttpClient<SecurityNotificationService>(client =>

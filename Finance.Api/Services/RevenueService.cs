@@ -1,4 +1,5 @@
-﻿using Finance.Api.Data;
+﻿using Finance.Api.Auth;
+using Finance.Api.Data;
 using Microsoft.EntityFrameworkCore;
 
 namespace Finance.Api.Services;
@@ -26,11 +27,12 @@ public record RevenueResult(
     Revenue? Revenue);
 
 /// <summary>
-/// BF-08 / BF-09: Validates and persists city revenue transactions in <see cref="AppDbContext"/>.
+/// BF-08 / BF-09 / BF-22: Validates and persists city revenue transactions in <see cref="AppDbContext"/> with audit tracking.
 /// </summary>
 public class RevenueService
 {
     private readonly IDbContextFactory<AppDbContext> _dbFactory;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
     private readonly object _lock = new();
 
     private static readonly HashSet<string> ValidSources =
@@ -46,9 +48,13 @@ public class RevenueService
     /// Initializes a new database-backed <see cref="RevenueService"/>.
     /// </summary>
     /// <param name="dbFactory">Factory for creating <see cref="AppDbContext"/> instances.</param>
-    public RevenueService(IDbContextFactory<AppDbContext> dbFactory)
+    /// <param name="httpContextAccessor">Optional HTTP context accessor for resolving BF-22 audit actors from JWT tokens.</param>
+    public RevenueService(
+        IDbContextFactory<AppDbContext> dbFactory,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _dbFactory = dbFactory;
+        _httpContextAccessor = httpContextAccessor;
     }
 
     /// <summary>
@@ -60,7 +66,7 @@ public class RevenueService
     }
 
     /// <summary>
-    /// Validates and records a city revenue transaction in the database.
+    /// Validates and records a city revenue transaction in the database, populating BF-22 audit fields.
     /// </summary>
     public RevenueResult RecordRevenue(
         string? source,
@@ -68,7 +74,8 @@ public class RevenueService
         decimal amount,
         string? description,
         string? residentId = null,
-        DateOnly? dueDate = null)
+        DateOnly? dueDate = null,
+        string? actor = null)
     {
         if (string.IsNullOrWhiteSpace(source) ||
             !ValidSources.Contains(source.Trim()))
@@ -106,6 +113,8 @@ public class RevenueService
         }
 
         bool isFine = source.Trim().Equals("FINES", StringComparison.OrdinalIgnoreCase);
+        DateTime now = DateTime.UtcNow;
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
 
         var entity = new RevenueEntity
         {
@@ -114,7 +123,10 @@ public class RevenueService
             DepartmentCode = department.Code,
             Amount = amount,
             Description = description.Trim(),
-            CreatedAtUtc = DateTime.UtcNow,
+            CreatedBy = resolvedActor,
+            CreatedAtUtc = now,
+            UpdatedBy = resolvedActor,
+            UpdatedAtUtc = now,
             ResidentId = isFine ? residentId?.Trim() : null,
             DueDate = isFine ? dueDate : null,
             OverdueNoticeStatus = null
@@ -150,10 +162,12 @@ public class RevenueService
     }
 
     /// <summary>
-    /// BF-20: Updates the delivery status of an overdue fine notice in the database.
+    /// BF-20 / BF-22: Updates the delivery status of an overdue fine notice in the database and updates <c>UpdatedBy</c> / <c>UpdatedAtUtc</c>.
     /// </summary>
-    public bool UpdateOverdueNoticeStatus(Guid id, string status)
+    public bool UpdateOverdueNoticeStatus(Guid id, string status, string? actor = null)
     {
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
+
         lock (_lock)
         {
             using var db = _dbFactory.CreateDbContext();
@@ -164,6 +178,8 @@ public class RevenueService
             }
 
             entity.OverdueNoticeStatus = status;
+            entity.UpdatedBy = resolvedActor;
+            entity.UpdatedAtUtc = DateTime.UtcNow;
             db.SaveChanges();
 
             return true;

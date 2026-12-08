@@ -84,7 +84,7 @@ public class FundingRequestsController : ControllerBase
         HttpContext?.RequestServices?.GetService<ILogger<FundingRequestsController>>()?.LogInformation(
             "Audit: funding request {Id} {Decision} by {User} ({Outcome})",
             id, request.Approved ? "approved" : "rejected",
-            User?.Identity?.Name ?? "anonymous", result.Outcome);
+            AuditUser.Resolve(HttpContext), result.Outcome);
 
         if (result.Outcome == FundingDecisionOutcome.Success &&
             result.Request is { } decided &&

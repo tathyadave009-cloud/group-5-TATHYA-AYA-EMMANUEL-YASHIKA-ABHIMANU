@@ -1,3 +1,4 @@
+using Finance.Api.Auth;
 using Finance.Api.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -63,13 +64,14 @@ public interface IBudgetFundingService
 }
 
 /// <summary>
-/// BF-07 / BF-09: Manages department funding requests persisted in <see cref="AppDbContext"/>.
+/// BF-07 / BF-09 / BF-22: Manages department funding requests persisted in <see cref="AppDbContext"/> with audit tracking.
 /// </summary>
 public class FundingRequestService
 {
     private readonly IDbContextFactory<AppDbContext> _dbFactory;
     private readonly IBudgetFundingService _budgetFundingService;
     private readonly Func<DateTime> _utcNow;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
     private readonly object _lock = new();
 
     /// <summary>
@@ -78,14 +80,17 @@ public class FundingRequestService
     /// <param name="dbFactory">Factory for creating <see cref="AppDbContext"/> instances.</param>
     /// <param name="budgetFundingService">Service used to credit approved amounts to department budgets.</param>
     /// <param name="utcNow">Optional clock function for deterministic testing.</param>
+    /// <param name="httpContextAccessor">Optional HTTP context accessor for resolving BF-22 audit actors from JWT tokens.</param>
     public FundingRequestService(
         IDbContextFactory<AppDbContext> dbFactory,
         IBudgetFundingService budgetFundingService,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _dbFactory = dbFactory;
         _budgetFundingService = budgetFundingService;
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _httpContextAccessor = httpContextAccessor;
     }
 
     /// <summary>
@@ -101,7 +106,7 @@ public class FundingRequestService
     }
 
     /// <summary>
-    /// Validates and persists a new pending funding request.
+    /// Validates and persists a new pending funding request, recording BF-22 <c>CreatedBy</c> and <c>UpdatedBy</c> audit fields.
     /// </summary>
     public FundingRequest Create(
         string? departmentCode,
@@ -110,7 +115,8 @@ public class FundingRequestService
         bool urgent,
         string? requisitionNumber = null,
         string? role = null,
-        int? positions = null)
+        int? positions = null,
+        string? actor = null)
     {
         if (string.IsNullOrWhiteSpace(departmentCode))
             throw new ArgumentException("Department code is required.");
@@ -129,6 +135,9 @@ public class FundingRequestService
         if (string.IsNullOrWhiteSpace(reason))
             throw new ArgumentException("Reason is required.");
 
+        DateTime now = _utcNow();
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
+
         var entity = new FundingRequestEntity
         {
             Id = Guid.NewGuid(),
@@ -136,7 +145,10 @@ public class FundingRequestService
             Amount = amount,
             Reason = reason.Trim(),
             Urgent = urgent,
-            CreatedAtUtc = _utcNow(),
+            CreatedBy = resolvedActor,
+            CreatedAtUtc = now,
+            UpdatedBy = resolvedActor,
+            UpdatedAtUtc = now,
             Status = FundingRequestStatus.Pending,
             DecidedAtUtc = null,
             RequisitionNumber = requisitionNumber,
@@ -176,10 +188,12 @@ public class FundingRequestService
     }
 
     /// <summary>
-    /// Approves or rejects a pending funding request and updates the department budget when approved.
+    /// Approves or rejects a pending funding request, updating the department budget when approved and recording BF-22 update audit fields.
     /// </summary>
-    public FundingDecisionResult Decide(Guid id, bool approved)
+    public FundingDecisionResult Decide(Guid id, bool approved, string? actor = null)
     {
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
+
         lock (_lock)
         {
             using var db = _dbFactory.CreateDbContext();
@@ -203,12 +217,21 @@ public class FundingRequestService
             }
 
             if (approved)
-                _budgetFundingService.AddFunds(entity.DepartmentCode, entity.Amount);
+            {
+                if (_budgetFundingService is ExpenseService expenseService)
+                    expenseService.AddFunds(entity.DepartmentCode, entity.Amount, resolvedActor);
+                else
+                    _budgetFundingService.AddFunds(entity.DepartmentCode, entity.Amount);
+            }
+
+            DateTime now = _utcNow();
 
             entity.Status = approved
                 ? FundingRequestStatus.Approved
                 : FundingRequestStatus.Rejected;
-            entity.DecidedAtUtc = _utcNow();
+            entity.DecidedAtUtc = now;
+            entity.UpdatedBy = resolvedActor;
+            entity.UpdatedAtUtc = now;
             entity.HrNotified = string.IsNullOrWhiteSpace(entity.RequisitionNumber)
                 ? null
                 : false;
@@ -225,10 +248,12 @@ public class FundingRequestService
     }
 
     /// <summary>
-    /// BF-29: Marks a decided HR funding request as notified in the database.
+    /// BF-29 / BF-22: Marks a decided HR funding request as notified in the database and updates audit metadata.
     /// </summary>
-    public FundingRequest MarkHrNotified(FundingRequest decidedRequest)
+    public FundingRequest MarkHrNotified(FundingRequest decidedRequest, string? actor = null)
     {
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
+
         lock (_lock)
         {
             using var db = _dbFactory.CreateDbContext();
@@ -240,6 +265,8 @@ public class FundingRequestService
                 return decidedRequest;
 
             entity.HrNotified = true;
+            entity.UpdatedBy = resolvedActor;
+            entity.UpdatedAtUtc = _utcNow();
             db.SaveChanges();
 
             return ToModel(entity);

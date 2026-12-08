@@ -1,3 +1,4 @@
+using Finance.Api.Auth;
 using Finance.Api.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
@@ -5,9 +6,27 @@ using Microsoft.EntityFrameworkCore.Design;
 namespace Finance.Api.Data;
 
 /// <summary>
+/// BF-22: Common audit fields tracked on every Budget &amp; Finance database table.
+/// </summary>
+public interface IAuditableEntity
+{
+    /// <summary>Username from the JWT token, or <c>"service"</c> when called without a token.</summary>
+    string CreatedBy { get; set; }
+
+    /// <summary>UTC timestamp when the row was created.</summary>
+    DateTime CreatedAtUtc { get; set; }
+
+    /// <summary>Username from the JWT token (or <c>"service"</c>) that last updated the row.</summary>
+    string UpdatedBy { get; set; }
+
+    /// <summary>UTC timestamp when the row was last updated.</summary>
+    DateTime UpdatedAtUtc { get; set; }
+}
+
+/// <summary>
 /// Database entity representing an approved department expense.
 /// </summary>
-public class ExpenseEntity
+public class ExpenseEntity : IAuditableEntity
 {
     /// <summary>Auto-increment sequence key preserving insertion order.</summary>
     public long Seq { get; set; }
@@ -24,14 +43,23 @@ public class ExpenseEntity
     /// <summary>Human-readable expense description.</summary>
     public string Description { get; set; } = "";
 
-    /// <summary>UTC timestamp when the expense was recorded.</summary>
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that created the expense.</summary>
+    public string CreatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the expense was recorded.</summary>
     public DateTime CreatedAtUtc { get; set; }
+
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that last updated the expense.</summary>
+    public string UpdatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the expense was last updated.</summary>
+    public DateTime UpdatedAtUtc { get; set; }
 }
 
 /// <summary>
 /// Database entity representing a city department's yearly budget allocation.
 /// </summary>
-public class BudgetEntity
+public class BudgetEntity : IAuditableEntity
 {
     /// <summary>Primary key department code (for example, EMS or HR).</summary>
     public string DepartmentCode { get; set; } = "";
@@ -39,17 +67,23 @@ public class BudgetEntity
     /// <summary>Current yearly allocated budget in CAD.</summary>
     public decimal Allocated { get; set; }
 
-    /// <summary>UTC timestamp when the budget row was created.</summary>
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that created the budget row.</summary>
+    public string CreatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the budget row was created.</summary>
     public DateTime CreatedAtUtc { get; set; }
 
-    /// <summary>UTC timestamp when the budget row was last updated.</summary>
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that last updated the budget row.</summary>
+    public string UpdatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the budget row was last updated.</summary>
     public DateTime UpdatedAtUtc { get; set; }
 }
 
 /// <summary>
 /// BF-09: Database entity representing a department funding request.
 /// </summary>
-public class FundingRequestEntity
+public class FundingRequestEntity : IAuditableEntity
 {
     /// <summary>Auto-increment sequence key preserving insertion order.</summary>
     public long Seq { get; set; }
@@ -69,8 +103,17 @@ public class FundingRequestEntity
     /// <summary>Whether the funding request is flagged as urgent.</summary>
     public bool Urgent { get; set; }
 
-    /// <summary>UTC timestamp when the funding request was submitted.</summary>
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that created the funding request.</summary>
+    public string CreatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the funding request was submitted.</summary>
     public DateTime CreatedAtUtc { get; set; }
+
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that last updated the funding request.</summary>
+    public string UpdatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the funding request was last updated.</summary>
+    public DateTime UpdatedAtUtc { get; set; }
 
     /// <summary>Current decision status (Pending, Approved, or Rejected).</summary>
     public FundingRequestStatus Status { get; set; }
@@ -94,7 +137,7 @@ public class FundingRequestEntity
 /// <summary>
 /// BF-09: Database entity representing a recorded city revenue transaction.
 /// </summary>
-public class RevenueEntity
+public class RevenueEntity : IAuditableEntity
 {
     /// <summary>Auto-increment sequence key preserving insertion order.</summary>
     public long Seq { get; set; }
@@ -114,8 +157,17 @@ public class RevenueEntity
     /// <summary>Description of the revenue record.</summary>
     public string Description { get; set; } = "";
 
-    /// <summary>UTC timestamp when the revenue was recorded.</summary>
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that created the revenue record.</summary>
+    public string CreatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the revenue was recorded.</summary>
     public DateTime CreatedAtUtc { get; set; }
+
+    /// <summary>BF-22: Username from JWT or <c>"service"</c> that last updated the revenue record.</summary>
+    public string UpdatedBy { get; set; } = AuditUser.ServiceActor;
+
+    /// <summary>BF-22: UTC timestamp when the revenue record was last updated.</summary>
+    public DateTime UpdatedAtUtc { get; set; }
 
     /// <summary>Optional resident identifier for FINES records.</summary>
     public string? ResidentId { get; set; }
@@ -151,7 +203,7 @@ public class AppDbContext : DbContext
     public DbSet<RevenueEntity> Revenues => Set<RevenueEntity>();
 
     /// <summary>
-    /// Configures keys, indexes, column lengths, and decimal precision for all entities.
+    /// Configures keys, indexes, column lengths, audit defaults, and decimal precision for all entities.
     /// </summary>
     /// <param name="modelBuilder">EF Core model builder.</param>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -163,6 +215,8 @@ public class AppDbContext : DbContext
             e.HasIndex(x => x.Id).IsUnique();
             e.Property(x => x.DepartmentCode).HasMaxLength(20);
             e.Property(x => x.Amount).HasPrecision(18, 2);
+            e.Property(x => x.CreatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
+            e.Property(x => x.UpdatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
             e.HasIndex(x => x.DepartmentCode);
         });
 
@@ -171,6 +225,8 @@ public class AppDbContext : DbContext
             b.HasKey(x => x.DepartmentCode);
             b.Property(x => x.DepartmentCode).HasMaxLength(20);
             b.Property(x => x.Allocated).HasPrecision(18, 2);
+            b.Property(x => x.CreatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
+            b.Property(x => x.UpdatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
         });
 
         modelBuilder.Entity<FundingRequestEntity>(f =>
@@ -182,6 +238,8 @@ public class AppDbContext : DbContext
             f.Property(x => x.Amount).HasPrecision(18, 2);
             f.Property(x => x.RequisitionNumber).HasMaxLength(128);
             f.Property(x => x.Role).HasMaxLength(256);
+            f.Property(x => x.CreatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
+            f.Property(x => x.UpdatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
             f.HasIndex(x => x.DepartmentCode);
         });
 
@@ -195,6 +253,8 @@ public class AppDbContext : DbContext
             r.Property(x => x.Amount).HasPrecision(18, 2);
             r.Property(x => x.ResidentId).HasMaxLength(128);
             r.Property(x => x.OverdueNoticeStatus).HasMaxLength(32);
+            r.Property(x => x.CreatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
+            r.Property(x => x.UpdatedBy).HasMaxLength(128).HasDefaultValue(AuditUser.ServiceActor);
             r.HasIndex(x => x.Source);
             r.HasIndex(x => x.DepartmentCode);
         });

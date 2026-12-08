@@ -86,7 +86,7 @@ public class BudgetsController : ControllerBase
         // BF-22: audit log of who changed which budget.
         HttpContext?.RequestServices?.GetService<ILogger<BudgetsController>>()?.LogInformation(
             "Audit: budget {Department} set to {Allocated} by {User}",
-            department.Code, request.Allocated, User?.Identity?.Name ?? "anonymous");
+            department.Code, request.Allocated, AuditUser.Resolve(HttpContext));
 
         return Ok(ToBudget(department));
     }
