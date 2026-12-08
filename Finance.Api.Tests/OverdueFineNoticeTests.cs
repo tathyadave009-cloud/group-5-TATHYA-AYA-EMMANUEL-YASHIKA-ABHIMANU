@@ -241,5 +241,76 @@ public class OverdueFineNoticeTests
         Assert.NotNull(updatedRevenue);
         Assert.Equal("Failed", updatedRevenue.OverdueNoticeStatus);
     }
+    /// <summary>
+    /// BF-20: A failed overdue notice can be retried
+    /// successfully when the Security service recovers.
+    /// </summary>
+    [Fact]
+    public async Task SendNotice_FailedThenRetried_StoresSent()
+    {
+        var revenueService = new RevenueService();
+
+        var result = revenueService.RecordRevenue(
+            "FINES",
+            "SEC",
+            200m,
+            "Overdue fine recovery test",
+            "RES-TEST-004",
+            DateOnly.FromDateTime(
+                DateTime.UtcNow.AddDays(-5)));
+
+        Assert.True(result.Approved);
+        Assert.NotNull(result.Revenue);
+
+        var fineId = result.Revenue.Id;
+        var controller = new RevenueController(revenueService);
+
+        // First attempt: Security is unavailable.
+        var failedHandler = new FakeHttpHandler(
+            HttpStatusCode.ServiceUnavailable);
+
+        using var failedClient = new HttpClient(failedHandler);
+
+        var failedService = CreateSecurityService(failedClient);
+
+        var firstResponse = await controller.SendOverdueNotice(
+            fineId,
+            failedService);
+
+        Assert.IsType<OkObjectResult>(firstResponse);
+
+        var failedRevenue = revenueService.GetRevenueById(fineId);
+
+        Assert.NotNull(failedRevenue);
+        Assert.Equal("Failed", failedRevenue.OverdueNoticeStatus);
+        Assert.NotNull(failedHandler.RequestBody);
+
+        // Retry: Security has recovered.
+        var successHandler = new FakeHttpHandler(
+            HttpStatusCode.OK);
+
+        using var successClient = new HttpClient(successHandler);
+
+        var successService = CreateSecurityService(successClient);
+
+        var retryResponse = await controller.SendOverdueNotice(
+            fineId,
+            successService);
+
+        Assert.IsType<OkObjectResult>(retryResponse);
+
+        var updatedRevenue = revenueService.GetRevenueById(fineId);
+
+        Assert.NotNull(updatedRevenue);
+        Assert.Equal("Sent", updatedRevenue.OverdueNoticeStatus);
+        Assert.NotNull(successHandler.RequestBody);
+
+        // Confirm no duplicate revenue was created.
+        Assert.Single(revenueService.GetRevenues());
+
+        Assert.Equal(
+            200m,
+            revenueService.GetRevenueSummary()["FINES"]);
+    }
 }
 

@@ -163,4 +163,87 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         Assert.False(string.IsNullOrWhiteSpace(error.Message));
         Assert.False(string.IsNullOrWhiteSpace(error.TraceId));
     }
+    /// <summary>
+    /// BF-20: Revenue list exposes fine details and notification
+    /// status required by the revenue management frontend.
+    /// </summary>
+    [Fact]
+    public async Task GetRevenue_FineRecord_ReturnsNoticeDetails()
+    {
+        var dueDate = DateTime.UtcNow
+            .AddDays(-5)
+            .ToString("yyyy-MM-dd");
+
+        var request = new
+        {
+            source = "FINES",
+            departmentCode = "SEC",
+            amount = 150m,
+            description = "BF-20 integration test fine",
+            residentId = "RES-TEST-BF20",
+            dueDate = dueDate
+        };
+
+        // Record an overdue fine.
+        var createResponse = await _client.PostAsJsonAsync(
+            "/api/budget/v1/revenue",
+            request);
+
+        Assert.Equal(
+            HttpStatusCode.Created,
+            createResponse.StatusCode);
+
+        using var createdJson = JsonDocument.Parse(
+            await createResponse.Content.ReadAsStringAsync());
+
+        var fineId = createdJson.RootElement
+            .GetProperty("revenue")
+            .GetProperty("id")
+            .GetGuid();
+
+        // Retrieve the revenue list.
+        var listResponse = await _client.GetAsync(
+            "/api/budget/v1/revenue");
+
+        Assert.Equal(
+            HttpStatusCode.OK,
+            listResponse.StatusCode);
+
+        using var listJson = JsonDocument.Parse(
+            await listResponse.Content.ReadAsStringAsync());
+
+        Assert.Equal(
+            JsonValueKind.Array,
+            listJson.RootElement.ValueKind);
+
+        var fine = Assert.Single(
+            listJson.RootElement
+                .EnumerateArray()
+                .Where(item =>
+                    item.GetProperty("id").GetGuid() == fineId));
+
+        Assert.Equal(
+            "FINES",
+            fine.GetProperty("source").GetString());
+
+        Assert.Equal(
+            "SEC",
+            fine.GetProperty("departmentCode").GetString());
+
+        Assert.Equal(
+            150m,
+            fine.GetProperty("amount").GetDecimal());
+
+        Assert.Equal(
+            "RES-TEST-BF20",
+            fine.GetProperty("residentId").GetString());
+
+        Assert.Equal(
+            dueDate,
+            fine.GetProperty("dueDate").GetString());
+
+        Assert.Equal(
+            JsonValueKind.Null,
+            fine.GetProperty("overdueNoticeStatus").ValueKind);
+    }
 }
