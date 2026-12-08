@@ -2,6 +2,8 @@
 using Finance.Api.Models;
 using Finance.Api.Services;
 using Microsoft.AspNetCore.Mvc;
+using Finance.Api.Auth;
+using Microsoft.AspNetCore.Authorization;
 namespace Finance.Api.Controllers;
 
 // Request body for recording city revenue.
@@ -72,8 +74,14 @@ public class RevenueController : ControllerBase
         return Ok(summary);
     }
 
-    // BF-20: Send an overdue fine notice to Security.
+       /// <summary>
+    /// BF-20: Sends an overdue fine notice to the Security service.
+    /// Requires Manager authorization when authentication is enabled.
+    /// Validates fine eligibility and records the notification
+    /// status as Sent or Failed.
+    /// </summary>
     [HttpPost("{id:guid}/overdue-notice")]
+    [Authorize(Policy = Policies.Manager)]
     public async Task<IActionResult> SendOverdueNotice(
         Guid id,
         [FromServices] SecurityNotificationService securityService)

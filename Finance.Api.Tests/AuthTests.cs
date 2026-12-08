@@ -149,4 +149,86 @@ public class AuthTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
+    /// <summary>
+    /// BF-20: An unauthenticated user cannot send an overdue notice.
+    /// </summary>
+    [Fact]
+    public async Task OverdueNotice_NoToken_Returns401()
+    {
+        using var factory = SecuredApi();
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsync(
+            $"/api/budget/v1/revenue/{Guid.NewGuid()}/overdue-notice",
+            null);
+
+        Assert.Equal(
+            HttpStatusCode.Unauthorized,
+            response.StatusCode);
+
+        using var doc = JsonDocument.Parse(
+            await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(
+            "unauthorized",
+            doc.RootElement.GetProperty("error").GetString());
+
+        Assert.False(string.IsNullOrWhiteSpace(
+            doc.RootElement.GetProperty("traceId").GetString()));
+    }
+
+    /// <summary>
+    /// BF-20: A regular User cannot send an overdue notice.
+    /// </summary>
+    [Fact]
+    public async Task OverdueNotice_UserRole_Returns403()
+    {
+        using var factory = SecuredApi();
+        using var client = factory.CreateClient();
+
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue(
+                "Bearer", Token("User"));
+
+        var response = await client.PostAsync(
+            $"/api/budget/v1/revenue/{Guid.NewGuid()}/overdue-notice",
+            null);
+
+        Assert.Equal(
+            HttpStatusCode.Forbidden,
+            response.StatusCode);
+
+        using var doc = JsonDocument.Parse(
+            await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(
+            "forbidden",
+            doc.RootElement.GetProperty("error").GetString());
+
+        Assert.False(string.IsNullOrWhiteSpace(
+            doc.RootElement.GetProperty("traceId").GetString()));
+    }
+
+    /// <summary>
+    /// BF-20: A Manager can access the overdue notice endpoint.
+    /// An unknown fine returns 404 rather than 401 or 403.
+    /// </summary>
+    [Fact]
+    public async Task OverdueNotice_ManagerRole_CanAccessEndpoint()
+    {
+        using var factory = SecuredApi();
+        using var client = factory.CreateClient();
+
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue(
+                "Bearer", Token("Manager"));
+
+        var response = await client.PostAsync(
+            $"/api/budget/v1/revenue/{Guid.NewGuid()}/overdue-notice",
+            null);
+
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            response.StatusCode);
+    }
 }
