@@ -12,6 +12,27 @@ namespace Finance.Api.Tests;
 // BF-30: GET /api/budget/v1/hr/payroll reads HR's /headcounts/payroll.
 public class HrPayrollTests
 {
+    // Same shape as HR's live GET /headcounts/payroll (PayrollHeadcountDto in HR's OpenAPI).
+    private const string HrPayrollJson =
+        "{\"asOf\":\"2026-12-08\",\"departments\":[" +
+        "{\"code\":\"EMS\",\"name\":\"Emergency Services\",\"headcount\":8,\"fullTime\":7,\"partTime\":1," +
+        "\"totalAnnualSalary\":599000.00,\"averageAnnualSalary\":74875.00,\"missingCompensation\":0}," +
+        "{\"code\":\"BUD\",\"name\":\"Budget & Treasury\",\"headcount\":2,\"fullTime\":2,\"partTime\":0," +
+        "\"totalAnnualSalary\":95000.00,\"averageAnnualSalary\":47500.00,\"missingCompensation\":0}]," +
+        "\"totalHeadcount\":10,\"totalAnnualSalary\":694000.00}";
+
+    [Fact]
+    public async Task Payroll_HrSendsJsonThatIsNotPayroll_Returns503()
+    {
+        // e.g. the base URL points at the wrong HR endpoint, or HR sends a bare list.
+        var handler = new PayrollHandler(HttpStatusCode.OK, "[{\"code\":\"EMS\"}]");
+
+        var result = await Controller(handler).GetPayrollAsync(CancellationToken.None);
+
+        var obj = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(503, obj.StatusCode);
+    }
+
     private sealed class PayrollHandler : HttpMessageHandler
     {
         private readonly HttpStatusCode _status;
@@ -40,25 +61,28 @@ public class HrPayrollTests
     {
         var http = new HttpClient(handler);
         if (configured)
-            http.BaseAddress = new Uri("https://hr.example.test/api/hr/v1/");
+            http.BaseAddress = new Uri("https://hr.example.test/");
         return new HrController(new HrClient(http));
     }
 
     [Fact]
     public async Task Payroll_HrAnswers_Returns200WithHrTotals()
     {
-        var handler = new PayrollHandler(HttpStatusCode.OK,
-            "[{\"departmentCode\":\"EMS\",\"headcount\":12,\"salaryCost\":840000}]");
+        var handler = new PayrollHandler(HttpStatusCode.OK, HrPayrollJson);
 
         var result = await Controller(handler).GetPayrollAsync(CancellationToken.None);
 
         var ok = Assert.IsType<OkObjectResult>(result);
         var json = Assert.IsType<JsonElement>(ok.Value);
-        Assert.Equal(JsonValueKind.Array, json.ValueKind);
-        Assert.Equal("EMS", json[0].GetProperty("departmentCode").GetString());
-        Assert.Equal(12, json[0].GetProperty("headcount").GetInt32());
+        Assert.Equal(JsonValueKind.Object, json.ValueKind);
+        var ems = json.GetProperty("departments")[0];
+        Assert.Equal("EMS", ems.GetProperty("code").GetString());
+        Assert.Equal(8, ems.GetProperty("headcount").GetInt32());
+        Assert.Equal(599000m, ems.GetProperty("totalAnnualSalary").GetDecimal());
+        Assert.Equal(10, json.GetProperty("totalHeadcount").GetInt32());
+        Assert.Equal(694000m, json.GetProperty("totalAnnualSalary").GetDecimal());
         Assert.Equal(HttpMethod.Get, handler.Method);
-        Assert.Equal("/api/hr/v1/headcounts/payroll", handler.Path);
+        Assert.Equal("/headcounts/payroll", handler.Path);
     }
 
     [Fact]
