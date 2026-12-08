@@ -57,7 +57,7 @@ builder.Services.AddSwaggerGen(options =>
     });
 });
 
-// BF-10: JWT login and roles from Registration (on when Jwt:Key is set).
+// BF-10: login and roles from Registration (on when Registration:BaseUrl or Jwt:Key is set).
 builder.Services.AddFinanceAuth(builder.Configuration);
 builder.Services.AddHttpContextAccessor();
 
@@ -79,7 +79,13 @@ builder.Services.AddDbContextFactory<AppDbContext>(options =>
     if (builder.Environment.IsDevelopment() && string.IsNullOrWhiteSpace(connectionString))
         options.UseInMemoryDatabase(inMemoryDbName);
     else
-        options.UseSqlServer(connectionString);
+        // The free Azure SQL database pauses when nobody uses it and takes up to a minute to wake up,
+        // so retry short connection failures instead of failing the request.
+        options.UseSqlServer(connectionString, sql =>
+            sql.EnableRetryOnFailure(
+                maxRetryCount: 6,
+                maxRetryDelay: TimeSpan.FromSeconds(15),
+                errorNumbersToAdd: null));
 });
 
 builder.Services.AddSingleton<ExpenseService>(sp =>

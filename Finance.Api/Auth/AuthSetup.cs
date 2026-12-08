@@ -1,5 +1,6 @@
 using System.Text;
 using Finance.Api.Models;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Authorization.Policy;
@@ -15,16 +16,45 @@ public static class Policies
 
 public static class AuthSetup
 {
-    // BF-10: login and roles from the Registration team (JWT).
-    // Turned on when Jwt:Key is set (App Service setting Jwt__Key).
-    // When it is not set (local runs, CI tests), the Manager policy lets every call through,
-    // so nothing changes until Registration's key is configured.
+    /// <summary>
+    /// BF-10: login and roles from the Registration team (group 3).
+    /// <list type="bullet">
+    /// <item><c>Registration:BaseUrl</c> set (Azure): every Bearer token is checked with Registration's
+    /// <c>POST /api/Login/validate</c>, because Registration does not share its signing key.</item>
+    /// <item><c>Jwt:Key</c> set: tokens are checked locally with that key (used by the tests).</item>
+    /// <item>Neither set (local runs, CI): the Manager policy lets every call through.</item>
+    /// </list>
+    /// </summary>
+    /// <param name="services">The app's services.</param>
+    /// <param name="config">The app's configuration.</param>
+    /// <returns>True when login is switched on.</returns>
     public static bool AddFinanceAuth(this IServiceCollection services, IConfiguration config)
     {
         string? key = config["Jwt:Key"];
-        bool enabled = !string.IsNullOrWhiteSpace(key);
+        bool jwtEnabled = !string.IsNullOrWhiteSpace(key);
 
-        if (enabled)
+        string? registrationUrl = config["Registration:BaseUrl"];
+        bool registrationEnabled = !jwtEnabled &&
+            Uri.TryCreate(registrationUrl?.Trim().TrimEnd('/') + "/", UriKind.Absolute, out var registrationAddress) &&
+            (registrationAddress.Scheme == Uri.UriSchemeHttps ||
+             (registrationAddress.Scheme == Uri.UriSchemeHttp && registrationAddress.IsLoopback));
+
+        bool enabled = jwtEnabled || registrationEnabled;
+
+        if (registrationEnabled)
+        {
+            var address = new Uri(registrationUrl!.Trim().TrimEnd('/') + "/");
+            services.AddMemoryCache();
+            services.AddHttpClient<RegistrationClient>(client =>
+            {
+                client.BaseAddress = address;
+                client.Timeout = TimeSpan.FromSeconds(10);
+            });
+            services
+                .AddAuthentication(RegistrationAuthHandler.SchemeName)
+                .AddScheme<AuthenticationSchemeOptions, RegistrationAuthHandler>(RegistrationAuthHandler.SchemeName, null);
+        }
+        else if (jwtEnabled)
         {
             string? issuer = config["Jwt:Issuer"];
             string? audience = config["Jwt:Audience"];
