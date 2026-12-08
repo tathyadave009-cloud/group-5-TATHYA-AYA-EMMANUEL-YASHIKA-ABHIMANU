@@ -59,9 +59,18 @@ public sealed class HrClient
             return false;
         }
     }
-    // BF-30: headcount and salary totals per department from HR
-    // (GET {Hr:BaseUrl}/headcounts/payroll). HR only shares totals, never individual salaries.
-    // Returns null when HR is not configured, down, slow (5 s) or sends something that is not JSON.
+    /// <summary>
+    /// BF-30 (HR-C19): headcount and salary totals per department from HR with
+    /// GET {Hr:BaseUrl}/headcounts/payroll. HR only shares totals, never individual salaries.
+    /// The base URL is HR's API root; the path is not under /api/hr/v1 (HR's OpenAPI, /openapi/v1.json).
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the call; a 5 second timeout also applies.</param>
+    /// <returns>
+    /// HR's PayrollHeadcountDto as sent: { asOf, departments: [{ code, name, headcount, fullTime, partTime,
+    /// totalAnnualSalary, averageAnnualSalary, missingCompensation }], totalHeadcount, totalAnnualSalary }.
+    /// Null when HR is not configured, down, slow, or answers with anything that is not that object
+    /// (for example HR's web page), so the page never shows made-up totals.
+    /// </returns>
     public async Task<JsonElement?> TryGetPayrollAsync(CancellationToken cancellationToken = default)
     {
         if (_httpClient.BaseAddress is null)
@@ -79,7 +88,14 @@ public sealed class HrClient
 
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
-            return document.RootElement.Clone();
+
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("departments", out var departments) ||
+                departments.ValueKind != JsonValueKind.Array)
+                return null;
+
+            return root.Clone();
         }
         catch (HttpRequestException)
         {

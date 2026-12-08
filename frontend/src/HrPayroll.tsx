@@ -39,8 +39,23 @@ function messageFrom(body: unknown, fallback: string): string {
   return fallback;
 }
 
+// HR's city-wide totals and payroll date (GET /headcounts/payroll: asOf, totalHeadcount,
+// totalAnnualSalary). Only what HR sent: nothing is computed or filled in here.
+type Totals = { asOf?: string; headcount?: number; salary?: number };
+
+function toTotals(data: unknown): Totals {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+  const obj = data as Record<string, unknown>;
+  return {
+    asOf: typeof obj.asOf === 'string' ? obj.asOf : undefined,
+    headcount: typeof obj.totalHeadcount === 'number' ? obj.totalHeadcount : undefined,
+    salary: typeof obj.totalAnnualSalary === 'number' ? obj.totalAnnualSalary : undefined,
+  };
+}
+
 export default function HrPayroll() {
   const [rows, setRows] = useState<Row[]>([]);
+  const [totals, setTotals] = useState<Totals>({});
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState('');
 
@@ -59,6 +74,7 @@ export default function HrPayroll() {
         const data: unknown = await res.json();
         if (active) {
           setRows(toRows(data));
+          setTotals(toTotals(data));
           setError('');
           setLoaded(true);
         }
@@ -93,7 +109,7 @@ export default function HrPayroll() {
             <tr>
               <th>Department</th>
               <th>Headcount</th>
-              <th>Salary cost</th>
+              <th>Annual salary cost</th>
             </tr>
           </thead>
           <tbody>
@@ -112,6 +128,7 @@ export default function HrPayroll() {
                 'employees',
               ]);
               const salary = pick(row, [
+                'totalAnnualSalary', // HR's live field name
                 'salaryCost',
                 'totalSalaryCost',
                 'totalSalary',
@@ -128,8 +145,18 @@ export default function HrPayroll() {
               );
             })}
           </tbody>
+          {(totals.headcount !== undefined || totals.salary !== undefined) && (
+            <tfoot>
+              <tr>
+                <th scope="row">City total (from HR)</th>
+                <td>{totals.headcount !== undefined ? String(totals.headcount) : '—'}</td>
+                <td>{totals.salary !== undefined ? money(totals.salary) : '—'}</td>
+              </tr>
+            </tfoot>
+          )}
         </table>
       )}
+      {totals.asOf && <p>HR payroll as of {totals.asOf}. Annual salary totals.</p>}
     </section>
   );
 }
