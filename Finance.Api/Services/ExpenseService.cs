@@ -1,3 +1,4 @@
+using Finance.Api.Auth;
 using Finance.Api.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -39,12 +40,13 @@ public record ExpensePage(
     int TotalCount);
 
 /// <summary>
-/// Manages department budgets and expenses in <see cref="AppDbContext"/>, including database migration and seeding on startup.
+/// Manages department budgets and expenses in <see cref="AppDbContext"/>, including database migration, seeding, and BF-22 audit tracking.
 /// </summary>
 public class ExpenseService : IBudgetFundingService
 {
     private readonly IDbContextFactory<AppDbContext> _dbFactory;
     private readonly Dictionary<string, decimal> _startingBudgets;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
     private readonly object _lock = new();
     private bool _initialized;
 
@@ -53,12 +55,15 @@ public class ExpenseService : IBudgetFundingService
     /// </summary>
     /// <param name="dbFactory">Factory for creating <see cref="AppDbContext"/> instances.</param>
     /// <param name="budgets">Initial department codes and allocated amounts to seed if not present.</param>
+    /// <param name="httpContextAccessor">Optional HTTP context accessor for resolving BF-22 audit actors from JWT tokens.</param>
     public ExpenseService(
         IDbContextFactory<AppDbContext> dbFactory,
-        Dictionary<string, decimal> budgets)
+        Dictionary<string, decimal> budgets,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _dbFactory = dbFactory;
         _startingBudgets = budgets;
+        _httpContextAccessor = httpContextAccessor;
         InitializeDatabase();
     }
 
@@ -82,6 +87,8 @@ public class ExpenseService : IBudgetFundingService
                 db.Database.EnsureCreated();
             }
 
+            DateTime now = DateTime.UtcNow;
+
             // Seed only departments that are not in the database yet,
             // so budget changes survive a restart.
             foreach (var (code, amount) in _startingBudgets)
@@ -93,8 +100,10 @@ public class ExpenseService : IBudgetFundingService
                     {
                         DepartmentCode = key,
                         Allocated = amount,
-                        CreatedAtUtc = DateTime.UtcNow,
-                        UpdatedAtUtc = DateTime.UtcNow
+                        CreatedBy = AuditUser.ServiceActor,
+                        CreatedAtUtc = now,
+                        UpdatedBy = AuditUser.ServiceActor,
+                        UpdatedAtUtc = now
                     });
                 }
             }
@@ -118,12 +127,13 @@ public class ExpenseService : IBudgetFundingService
             DateTime.SpecifyKind(e.CreatedAtUtc, DateTimeKind.Utc));
 
     /// <summary>
-    /// Validates and records a department expense if sufficient budget remains.
+    /// Validates and records a department expense if sufficient budget remains, populating BF-22 audit fields.
     /// </summary>
     public ExpenseResult RecordExpense(
         string? departmentCode,
         decimal amount,
-        string? description)
+        string? description,
+        string? actor = null)
     {
         if (string.IsNullOrWhiteSpace(departmentCode))
             return new(false, "Department code is required.", null, null);
@@ -138,6 +148,7 @@ public class ExpenseService : IBudgetFundingService
             return new(false, "Description is required.", null, null);
 
         string code = departmentCode.Trim().ToUpperInvariant();
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
 
         // Check and save together to prevent simultaneous overspending.
         lock (_lock)
@@ -153,12 +164,14 @@ public class ExpenseService : IBudgetFundingService
             if (amount > remaining)
                 return new(false, "Expense exceeds the remaining budget.", remaining, null);
 
+            DateTime now = DateTime.UtcNow;
+
             var expense = new Expense(
                 Guid.NewGuid(),
                 code,
                 amount,
                 description.Trim(),
-                DateTime.UtcNow);
+                now);
 
             db.Expenses.Add(new ExpenseEntity
             {
@@ -166,7 +179,10 @@ public class ExpenseService : IBudgetFundingService
                 DepartmentCode = expense.DepartmentCode,
                 Amount = expense.Amount,
                 Description = expense.Description,
-                CreatedAtUtc = expense.CreatedAtUtc
+                CreatedBy = resolvedActor,
+                CreatedAtUtc = now,
+                UpdatedBy = resolvedActor,
+                UpdatedAtUtc = now
             });
             db.SaveChanges();
 
@@ -210,11 +226,12 @@ public class ExpenseService : IBudgetFundingService
     }
 
     /// <summary>
-    /// BF-06: Updates a department's yearly budget allocation, refusing amounts below what is already spent.
+    /// BF-06 / BF-22: Updates a department's yearly budget allocation and records <c>UpdatedBy</c> / <c>UpdatedAtUtc</c>.
     /// </summary>
     public BudgetChangeResult SetAllocation(
         string? departmentCode,
-        decimal newAllocated)
+        decimal newAllocated,
+        string? actor = null)
     {
         if (string.IsNullOrWhiteSpace(departmentCode))
             return new(false, "Department code is required.");
@@ -226,6 +243,7 @@ public class ExpenseService : IBudgetFundingService
             return new(false, "New budget must have at most two decimal places.");
 
         string code = departmentCode.Trim().ToUpperInvariant();
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
 
         lock (_lock)
         {
@@ -245,7 +263,8 @@ public class ExpenseService : IBudgetFundingService
             }
 
             budget.Allocated = newAllocated;
-            budget.UpdatedAtUtc = DateTime.UtcNow; // BF-22
+            budget.UpdatedBy = resolvedActor;
+            budget.UpdatedAtUtc = DateTime.UtcNow;
             db.SaveChanges();
 
             return new(true, "Budget updated.");
@@ -253,9 +272,15 @@ public class ExpenseService : IBudgetFundingService
     }
 
     /// <summary>
-    /// BF-07: Adds approved funding request funds to a department's yearly budget.
+    /// BF-07: Adds approved funding request funds to a department's yearly budget using the active HTTP actor or <c>"service"</c>.
     /// </summary>
-    public void AddFunds(string departmentCode, decimal amount)
+    public void AddFunds(string departmentCode, decimal amount) =>
+        AddFunds(departmentCode, amount, actor: null);
+
+    /// <summary>
+    /// BF-07 / BF-22: Adds approved funding request funds to a department's yearly budget and updates audit fields.
+    /// </summary>
+    public void AddFunds(string departmentCode, decimal amount, string? actor)
     {
         if (string.IsNullOrWhiteSpace(departmentCode))
             throw new ArgumentException("Department code is required.");
@@ -267,6 +292,7 @@ public class ExpenseService : IBudgetFundingService
             throw new ArgumentException("Amount must have at most two decimal places.");
 
         string code = departmentCode.Trim().ToUpperInvariant();
+        string resolvedActor = AuditUser.Resolve(_httpContextAccessor, actor);
 
         lock (_lock)
         {
@@ -277,7 +303,8 @@ public class ExpenseService : IBudgetFundingService
                 throw new ArgumentException("Unknown department code.");
 
             budget.Allocated += amount;
-            budget.UpdatedAtUtc = DateTime.UtcNow; // BF-22
+            budget.UpdatedBy = resolvedActor;
+            budget.UpdatedAtUtc = DateTime.UtcNow;
             db.SaveChanges();
         }
     }
