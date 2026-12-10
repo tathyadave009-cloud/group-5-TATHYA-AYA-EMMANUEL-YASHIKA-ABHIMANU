@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -26,11 +27,15 @@ public sealed class HrClient
 
     /// <summary>
     /// BF-29 (HR-C17): tells HR the budget decision for a hire requisition with
-    /// PATCH {Hr:BaseUrl}/requisitions/{number} and body { "budgetDecision": "Approved" | "Rejected" }.
+    /// PATCH {Hr:BaseUrl}/requisitions/{number}. HR's workflow (UpdateRequisitionRequest) moves
+    /// AwaitingBudget to Approved or Rejected, and Approved needs budgetDecision Approved, so we send
+    /// { "budgetDecision": d, "status": d } to move the requisition on in one call.
+    /// If HR refuses the status move (400 or 422, for example the requisition is already further on),
+    /// we send { "budgetDecision": d } alone, so HR still records the decision.
     /// </summary>
     /// <param name="requisitionNumber">HR's requisition number, e.g. REQ-0000001 (sent by HR as its own field).</param>
     /// <param name="approved">True for Approved, false for Rejected.</param>
-    /// <param name="cancellationToken">Cancels the call; a 5 second timeout also applies.</param>
+    /// <param name="cancellationToken">Cancels the call; a 5 second timeout also applies to the whole exchange.</param>
     /// <returns>
     /// True only when HR answers 2xx with its requisition (JSON) showing the same budgetDecision.
     /// False when HR is not configured, down, slow, refuses the change, or answers with something
@@ -54,32 +59,19 @@ public sealed class HrClient
             .CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
 
-        using var request = new HttpRequestMessage(
-            HttpMethod.Patch,
-            $"requisitions/{number}")
-        {
-            Content = JsonContent.Create(new { budgetDecision = decision })
-        };
-
         try
         {
-            using var response = await _httpClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                timeout.Token);
+            var (statusCode, recorded) = await PatchRequisitionAsync(
+                number, new { budgetDecision = decision, status = decision }, decision, timeout.Token);
 
-            if (!response.IsSuccessStatusCode)
-                return false;
+            if (statusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+            {
+                // HR did not allow the status move: record the decision alone.
+                (_, recorded) = await PatchRequisitionAsync(
+                    number, new { budgetDecision = decision }, decision, timeout.Token);
+            }
 
-            // HR answers 200 with the updated RequisitionDto. Check it really is HR's
-            // requisition and that it now carries our decision.
-            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
-
-            return document.RootElement.ValueKind == JsonValueKind.Object &&
-                   document.RootElement.TryGetProperty("budgetDecision", out var recorded) &&
-                   recorded.ValueKind == JsonValueKind.String &&
-                   string.Equals(recorded.GetString(), decision, StringComparison.OrdinalIgnoreCase);
+            return recorded;
         }
         catch (HttpRequestException)
         {
@@ -95,6 +87,49 @@ public sealed class HrClient
             return false;
         }
     }
+
+    /// <summary>
+    /// Sends one PATCH to HR's requisition and checks the answer.
+    /// </summary>
+    /// <param name="escapedNumber">The requisition number, already escaped for the URL.</param>
+    /// <param name="body">The JSON body to send.</param>
+    /// <param name="decision">The budget decision HR must show afterwards.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <returns>HR's status code, and true when HR answered 2xx with its requisition carrying our decision.</returns>
+    private async Task<(HttpStatusCode StatusCode, bool Recorded)> PatchRequisitionAsync(
+        string escapedNumber,
+        object body,
+        string decision,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(
+            HttpMethod.Patch,
+            $"requisitions/{escapedNumber}")
+        {
+            Content = JsonContent.Create(body)
+        };
+
+        using var response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+
+        if (!response.IsSuccessStatusCode)
+            return (response.StatusCode, false);
+
+        // HR answers 200 with the updated RequisitionDto. Check it really is HR's
+        // requisition and that it now carries our decision.
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+
+        bool recorded = document.RootElement.ValueKind == JsonValueKind.Object &&
+                        document.RootElement.TryGetProperty("budgetDecision", out var value) &&
+                        value.ValueKind == JsonValueKind.String &&
+                        string.Equals(value.GetString(), decision, StringComparison.OrdinalIgnoreCase);
+
+        return (response.StatusCode, recorded);
+    }
+
     /// <summary>
     /// BF-30 (HR-C19): headcount and salary totals per department from HR with
     /// GET {Hr:BaseUrl}/headcounts/payroll. HR only shares totals, never individual salaries.
