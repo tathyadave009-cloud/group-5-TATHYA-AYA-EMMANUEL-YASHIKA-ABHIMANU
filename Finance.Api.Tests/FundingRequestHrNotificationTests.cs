@@ -12,7 +12,7 @@ using Microsoft.AspNetCore.Mvc;
 using Xunit;
 
 // BF-29: the funding decision goes back to HR with PATCH {Hr:BaseUrl}/requisitions/{number}
-// and { "budgetDecision": "Approved" | "Rejected" } (HR's OpenAPI, UpdateRequisitionRequest).
+// and { "budgetDecision": d, "status": d } (HR's OpenAPI, UpdateRequisitionRequest), or the decision alone if HR refuses the move.
 // HR answers 200 with the updated RequisitionDto.
 public class FundingRequestHrNotificationTests
 {
@@ -80,7 +80,55 @@ public class FundingRequestHrNotificationTests
         Assert.Equal(
             expectedDecision,
             payload.RootElement.GetProperty("budgetDecision").GetString());
-        Assert.Single(payload.RootElement.EnumerateObject());
+        // The same call also moves HR's requisition on (AwaitingBudget -> Approved / Rejected).
+        Assert.Equal(
+            expectedDecision,
+            payload.RootElement.GetProperty("status").GetString());
+    }
+
+    [Theory]
+    [InlineData(400)]
+    [InlineData(422)]
+    public async Task TryNotifyDecision_HrRefusesStatusMove_SendsDecisionAlone(int refusal)
+    {
+        // HR refuses the status move (for example the requisition is already Filling),
+        // so we send the budget decision alone and HR still records it.
+        using var handler = new SequenceHrHandler(
+            ((HttpStatusCode)refusal, "{\"title\":\"Not an allowed move\"}"),
+            (HttpStatusCode.OK, RequisitionJson("REQ-0000001", "Approved")));
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(HrRoot) };
+
+        bool notified = await new HrClient(httpClient)
+            .TryNotifyDecisionAsync("REQ-0000001", approved: true);
+
+        Assert.True(notified);
+        Assert.Equal(2, handler.Bodies.Count);
+
+        using (var first = JsonDocument.Parse(handler.Bodies[0]))
+        {
+            Assert.Equal("Approved", first.RootElement.GetProperty("budgetDecision").GetString());
+            Assert.Equal("Approved", first.RootElement.GetProperty("status").GetString());
+        }
+
+        using (var second = JsonDocument.Parse(handler.Bodies[1]))
+        {
+            Assert.Equal("Approved", second.RootElement.GetProperty("budgetDecision").GetString());
+            Assert.Single(second.RootElement.EnumerateObject());
+        }
+    }
+
+    [Fact]
+    public async Task TryNotifyDecision_HrDown_DoesNotRetryWithoutStatus()
+    {
+        using var handler = new SequenceHrHandler(
+            (HttpStatusCode.ServiceUnavailable, "{}"));
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(HrRoot) };
+
+        bool notified = await new HrClient(httpClient)
+            .TryNotifyDecisionAsync("REQ-0000001", approved: false);
+
+        Assert.False(notified);
+        Assert.Single(handler.Bodies);
     }
 
     [Fact]
@@ -140,6 +188,31 @@ public class FundingRequestHrNotificationTests
     private sealed class FakeBudgetFundingService : IBudgetFundingService
     {
         public void AddFunds(string departmentCode, decimal amount) { }
+    }
+
+    /// <summary>Fake HR service that answers each call with the next response in its list.</summary>
+    private sealed class SequenceHrHandler : HttpMessageHandler
+    {
+        private readonly (HttpStatusCode Status, string Body)[] _responses;
+
+        public SequenceHrHandler(params (HttpStatusCode Status, string Body)[] responses)
+        {
+            _responses = responses;
+        }
+
+        public System.Collections.Generic.List<string> Bodies { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            Bodies.Add(request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken));
+            var (status, body) = _responses[Math.Min(Bodies.Count - 1, _responses.Length - 1)];
+            return new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+        }
     }
 
     /// <summary>Fake HR service that records the outbound request.</summary>
